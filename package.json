@@ -4,7 +4,7 @@
   "description": "An absolute beginner's programming assistant that explains highlighted code snippets and errors in plain, jargon-free English directly inside your editor.",
   "publisher": "Ruvaaaaaa",
   "icon": "icon.png",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "repository": {
     "type": "git",
     "url": "https://github.com/Ruvaaa/code-learner-extension.git"
@@ -45,6 +45,8 @@
   ],
   "activationEvents": [
     "onView:codeLearner.mainSidebarView",
+    "onCommand:code-learner.configureApiKey",
+    "onCommand:code-learner.clearApiKey",
     "onCommand:code-learner.explainCode",
     "onCommand:code-learner.generateConceptualModel",
     "onCommand:code-learner.addQuickComment",
@@ -74,6 +76,15 @@
       ]
     },
     "commands": [
+      {
+        "command": "code-learner.configureApiKey",
+        "title": "Code Learner: Configure BYOK API Key",
+        "icon": "$(key)"
+      },
+      {
+        "command": "code-learner.clearApiKey",
+        "title": "Code Learner: Remove BYOK API Key"
+      },
       {
         "command": "code-learner.explainCode",
         "title": "Code Learner: Explain Selected Code",
@@ -150,10 +161,23 @@
     "configuration": {
       "title": "Code Learner",
       "properties": {
-        "codeLearner.apiKey": {
+        "codeLearner.provider": {
+          "type": "string",
+          "enum": [
+            "groq",
+            "huggingface"
+          ],
+          "enumDescriptions": [
+            "Use Groq for direct BYOK requests.",
+            "Use the Hugging Face Inference API for direct BYOK requests."
+          ],
+          "default": "groq",
+          "description": "AI provider used when a BYOK API key is configured."
+        },
+        "codeLearner.model": {
           "type": "string",
           "default": "",
-          "description": "Your API key for Groq (gsk_...) or Hugging Face (hf_...)."
+          "markdownDescription": "Optional model ID override. Leave empty to use the provider default (`llama-3.3-70b-versatile` for Groq or `meta-llama/Llama-3.3-70B-Instruct` for Hugging Face)."
         }
       }
     }

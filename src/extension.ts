@@ -1,7 +1,133 @@
 import * as vscode from 'vscode';
+import { combineConceptualModelResponse, renderMermaidFlowchart } from './flowchart';
+import { escapeHtml } from './html';
+import { renderSafeMarkdown } from './safeMarkdown';
+
+const BYOK_SECRET_KEY = 'codeLearner.byokApiKey';
+const LEGACY_API_KEY_SETTING = 'codeLearner.apiKey';
+const AI_REQUEST_TIMEOUT_MS = 60_000;
+const CONCEPTUAL_MODEL_INSTRUCTIONS = 'Explain the actual end-to-end project flow for a beginner. Start at program start, show the user inputs, the important processing/calculations, decisions or loops where they affect the flow, and the final outputs/end. Use a small number of clear, concise steps; do not make a box for every line or function. Include an overview after the chart. The first part of your response must be one Mermaid flowchart in a ```mermaid fenced block using only `flowchart TD`, simple node IDs, square-bracket labels, arrows, and optional `-->|Yes|` or `-->|No|` branch labels. Keep node labels concise and base every step on the supplied code.';
+
+interface AiRequestPayload {
+    mode: string;
+    snippet?: string;
+    code?: string;
+    fullContext?: string;
+    languageId?: string;
+    error?: string;
+    instructions?: string;
+}
+
+interface ProxyResponse {
+    result?: string;
+    message?: string;
+    text?: string;
+    explanation?: string;
+    mermaid?: string;
+}
+
+interface ProviderResponse {
+    choices?: Array<{ message?: { content?: string } }>;
+    error?: { message?: string } | string;
+    message?: string;
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    return fetch(url, { ...init, signal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS) });
+}
+
+function getErrorMessage(error: unknown): string {
+    if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+        return `The request timed out after ${AI_REQUEST_TIMEOUT_MS / 1000} seconds.`;
+    }
+    return error instanceof Error ? error.message : 'An unexpected error occurred.';
+}
+
+function getResponseError(body: string): string {
+    try {
+        const data = JSON.parse(body) as { error?: unknown; message?: unknown };
+        if (typeof data.error === 'string') {
+            return data.error;
+        }
+        if (data.error && typeof data.error === 'object' && 'message' in data.error && typeof data.error.message === 'string') {
+            return data.error.message;
+        }
+        if (typeof data.message === 'string') {
+            return data.message;
+        }
+    } catch {
+        // Use the plain-text provider response below.
+    }
+
+    return body.trim().slice(0, 500) || 'The provider rejected the request.';
+}
+
+function parseResponseJson<T>(body: string): T | undefined {
+    try {
+        return JSON.parse(body) as T;
+    } catch {
+        return undefined;
+    }
+}
+
+async function migrateLegacyApiKey(secrets: vscode.SecretStorage): Promise<void> {
+    const configuration = vscode.workspace.getConfiguration('codeLearner');
+    const inspection = configuration.inspect<string>(LEGACY_API_KEY_SETTING);
+    const legacyKey = configuration.get<string>(LEGACY_API_KEY_SETTING);
+    if (!legacyKey) {
+        return;
+    }
+
+    await secrets.store(BYOK_SECRET_KEY, legacyKey);
+    for (const [value, target] of [
+        [inspection?.globalValue, vscode.ConfigurationTarget.Global],
+        [inspection?.workspaceValue, vscode.ConfigurationTarget.Workspace],
+        [inspection?.workspaceFolderValue, vscode.ConfigurationTarget.WorkspaceFolder]
+    ] as const) {
+        if (value) {
+            await configuration.update(LEGACY_API_KEY_SETTING, undefined, target);
+        }
+    }
+}
+
+async function configureApiKey(secrets: vscode.SecretStorage): Promise<void> {
+    const provider = vscode.workspace.getConfiguration('codeLearner').get<string>('provider', 'groq');
+    const providerLabel = provider === 'huggingface' ? 'Hugging Face' : 'Groq';
+
+    const apiKey = await vscode.window.showInputBox({
+        title: `Configure ${providerLabel} API Key`,
+        prompt: `Enter your ${providerLabel} API key. It is stored securely in VS Code Secret Storage.`,
+        password: true,
+        ignoreFocusOut: true,
+        validateInput: value => value.trim() ? undefined : 'An API key is required.'
+    });
+
+    if (!apiKey) {
+        return;
+    }
+
+    await secrets.store(BYOK_SECRET_KEY, apiKey.trim());
+    await vscode.window.showInformationMessage(`${providerLabel} API key saved securely.`);
+}
 
 export function activate(context: vscode.ExtensionContext) {
-    const provider = new CodeLearnerViewProvider(context.extensionUri);
+    const provider = new CodeLearnerViewProvider(context.extensionUri, context.secrets);
+    void migrateLegacyApiKey(context.secrets).catch(error => {
+        void vscode.window.showErrorMessage(`Code Learner could not migrate the saved API key: ${getErrorMessage(error)}`);
+    });
+
+    const configureApiKeyCommand = vscode.commands.registerCommand(
+        'code-learner.configureApiKey',
+        () => configureApiKey(context.secrets)
+    );
+
+    const clearApiKeyCommand = vscode.commands.registerCommand(
+        'code-learner.clearApiKey',
+        async () => {
+            await context.secrets.delete(BYOK_SECRET_KEY);
+            await vscode.window.showInformationMessage('Code Learner BYOK API key removed. The extension will use the serverless proxy.');
+        }
+    );
 
     // Register provider using the updated view ID matching package.json
     context.subscriptions.push(
@@ -35,7 +161,7 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             const languageId = editor.document.languageId;
-            await provider.handleExplainCode(selectedText, languageId);
+            await provider.handleExplainCode(selectedText, languageId, editor.document.getText());
         }
     );
 
@@ -79,7 +205,7 @@ export function activate(context: vscode.ExtensionContext) {
 
             const comment = await provider.generateQuickComment(selectedText, editor.document.languageId);
             if (comment) {
-                editor.edit((editBuilder: vscode.TextEditorEdit) => {
+                await editor.edit((editBuilder: vscode.TextEditorEdit) => {
                     editBuilder.insert(selection.start, `${comment}\n`);
                 });
             }
@@ -146,7 +272,7 @@ export function activate(context: vscode.ExtensionContext) {
     // Notebook Execution Failure Listener
     const notebooksApi = (vscode as Record<string, any>).notebooks;
     if (notebooksApi && typeof notebooksApi.onDidChangeNotebookCellExecutionState === 'function') {
-        notebooksApi.onDidChangeNotebookCellExecutionState(async (event: any) => {
+        context.subscriptions.push(notebooksApi.onDidChangeNotebookCellExecutionState(async (event: any) => {
             if (event.state === 1 || event.state === 'Idle') {
                 const cell = event.cell;
                 if (!cell || !Array.isArray(cell.outputs)) {
@@ -169,10 +295,12 @@ export function activate(context: vscode.ExtensionContext) {
                     }
                 }
             }
-        });
+        }));
     }
 
     context.subscriptions.push(
+        configureApiKeyCommand,
+        clearApiKeyCommand,
         explainCodeCommand,
         generateModelCommand,
         addQuickCommentCommand,
@@ -186,7 +314,10 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
     public static readonly viewType = 'codeLearner.mainSidebarView';
     private _view?: vscode.WebviewView;
 
-    constructor(private readonly _extensionUri: vscode.Uri) {}
+    constructor(
+        private readonly _extensionUri: vscode.Uri,
+        private readonly _secrets: vscode.SecretStorage
+    ) {}
 
     public resolveWebviewView(
         webviewView: vscode.WebviewView,
@@ -196,33 +327,35 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
         this._view = webviewView;
 
         webviewView.webview.options = {
-            enableScripts: true,
+            enableScripts: false,
             localResourceRoots: [this._extensionUri]
         };
 
         webviewView.webview.html = this._getHtmlForWebview(webviewView.webview, '<p>Highlight code and right-click to start learning!</p>');
     }
 
-    public async handleExplainCode(code: string, languageId: string) {
+    public async handleExplainCode(code: string, languageId: string, fullContext: string) {
         this.showLoading('Explaining code in plain English...', code);
         const response = await this.queryAiProxy({
             mode: 'explain',
             snippet: code,
             code,
+            fullContext,
             languageId
         });
         await this.renderMarkdownResponse(response, code);
     }
 
     public async handleGenerateConceptualModel(code: string, languageId: string) {
-        this.showLoading('Generating visual conceptual model...'); 
+        this.showLoading('Generating visual conceptual model...');
         const response = await this.queryAiProxy({
             mode: 'conceptual_model',
+            instructions: CONCEPTUAL_MODEL_INSTRUCTIONS,
             snippet: code,
             code,
             languageId
         });
-        await this.renderMarkdownResponse(response); 
+        await this.renderMarkdownResponse(response, undefined, true);
     }
 
     public async generateQuickComment(code: string, languageId: string): Promise<string | null> {
@@ -278,25 +411,108 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
         await this.renderMarkdownResponse(response, code);
     }
 
-    private async queryAiProxy(payload: Record<string, any>): Promise<string> {
+    private async queryAiProxy(payload: AiRequestPayload): Promise<string> {
         try {
-            const response = await fetch('https://code-learnler-extension-proxy.vercel.app/api/explain', {
+            const apiKey = await this._secrets.get(BYOK_SECRET_KEY);
+            if (apiKey) {
+                return await this.queryByokProvider(payload, apiKey);
+            }
+
+            const proxyPayload = { ...payload };
+            delete proxyPayload.instructions;
+            const response = await fetchWithTimeout('https://code-learnler-extension-proxy.vercel.app/api/explain', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(proxyPayload)
             });
+            const body = await response.text();
 
             if (!response.ok) {
-                const errorData = await response.json().catch(() => ({}));
-                return `**Error ${response.status}:** ${errorData.error || errorData.message || 'Server rejected the request.'}`;
+                return `**Proxy Error ${response.status}:** ${getResponseError(body)}`;
             }
 
-            const data = (await response.json()) as { result?: string; message?: string; text?: string; explanation?: string };
-            return data.result || data.explanation || data.message || data.text || 'No response generated.';
-        } catch (err: any) {
-            return `**Connection Error:** ${err.message || 'Unable to connect to assistant backend.'}`;
+            const data = parseResponseJson<ProxyResponse>(body);
+            if (!data) {
+                return '**Proxy Response Error:** The server returned invalid JSON.';
+            }
+
+            const result = [data.result, data.explanation, data.message, data.text]
+                .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+                || 'No response generated.';
+            return payload.mode === 'conceptual_model'
+                ? combineConceptualModelResponse(result, typeof data.mermaid === 'string' ? data.mermaid : undefined)
+                : result;
+        } catch (error) {
+            return `**Request Error:** ${getErrorMessage(error)}`;
+        }
+    }
+
+    private async queryByokProvider(payload: AiRequestPayload, apiKey: string): Promise<string> {
+        const configuration = vscode.workspace.getConfiguration('codeLearner');
+        const provider = configuration.get<string>('provider', 'groq');
+        const configuredModel = configuration.get<string>('model', '').trim();
+        const model = configuredModel || (provider === 'huggingface'
+            ? 'meta-llama/Llama-3.3-70B-Instruct'
+            : 'llama-3.3-70b-versatile');
+        const endpoint = provider === 'huggingface'
+            ? 'https://router.huggingface.co/v1/chat/completions'
+            : 'https://api.groq.com/openai/v1/chat/completions';
+
+        const modeInstructions: Record<string, string> = {
+            explain: 'Explain the selected code clearly for an absolute beginner. Define unfamiliar terms.',
+            conceptual_model: CONCEPTUAL_MODEL_INSTRUCTIONS,
+            quick_comment: 'Generate one concise explanatory comment for the selected code. Reply with only the comment text.',
+            examples_and_projects: 'Suggest practical examples and beginner-friendly mini-project ideas related to the code.',
+            explain_error: 'Explain the programming error in plain language and suggest a beginner-friendly fix.',
+            notebook_error: 'Explain the notebook execution error and suggest a beginner-friendly fix.'
+        };
+        const instruction = String(payload.instructions || modeInstructions[String(payload.mode)] || 'Help the beginner understand this code.');
+        const userContent = [
+            instruction,
+            `Language: ${payload.languageId || 'unknown'}`,
+            payload.error ? `Error: ${payload.error}` : '',
+            payload.fullContext ? `Full file context:\n${payload.fullContext}` : '',
+            payload.code ? `Code:\n${payload.code}` : ''
+        ].filter(Boolean).join('\n\n');
+
+        try {
+            const response = await fetchWithTimeout(endpoint, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${apiKey}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    model,
+                    messages: [
+                        {
+                            role: 'system',
+                            content: 'You are Code Learner, a patient programming tutor. Use plain English and be accurate.'
+                        },
+                        {
+                            role: 'user',
+                            content: userContent
+                        }
+                    ],
+                    temperature: 0.7
+                })
+            });
+            const body = await response.text();
+
+            if (!response.ok) {
+                return `**BYOK Error ${response.status}:** ${getResponseError(body)}`;
+            }
+
+            const data = parseResponseJson<ProviderResponse>(body);
+            if (!data) {
+                return '**BYOK Response Error:** The provider returned invalid JSON.';
+            }
+            const content = data.choices?.[0]?.message?.content;
+            return content?.trim() || 'No response generated.';
+        } catch (error) {
+            return `**BYOK Request Error:** ${getErrorMessage(error)}`;
         }
     }
 
@@ -308,14 +524,25 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    private async renderMarkdownResponse(markdownText: string, snippetCode?: string) {
+    private async renderMarkdownResponse(markdownText: string, snippetCode?: string, isConceptualModel = false) {
         if (this._view) {
             try {
-                const { marked } = await import('marked');
-                const htmlContent = await marked.parse(markdownText);
-                this._view.webview.html = this._getHtmlForWebview(this._view.webview, htmlContent, snippetCode);
-            } catch {
-                this._view.webview.html = this._getHtmlForWebview(this._view.webview, `<pre>${markdownText}</pre>`, snippetCode);
+                const flowchartHtml = isConceptualModel ? renderMermaidFlowchart(markdownText) : undefined;
+                const narrative = isConceptualModel
+                    ? markdownText.replace(/```mermaid\s*[\s\S]*?```/i, '').trim()
+                    : markdownText;
+                const htmlContent = await renderSafeMarkdown(narrative);
+                const missingChartMessage = isConceptualModel && !flowchartHtml
+                    ? '<p class="flowchart-warning">The response did not include a valid flowchart. Try generating the conceptual model again.</p>'
+                    : '';
+                this._view.webview.html = this._getHtmlForWebview(
+                    this._view.webview,
+                    `${flowchartHtml ?? ''}${missingChartMessage}${htmlContent}`,
+                    snippetCode
+                );
+            } catch (error) {
+                const message = `<p class="flowchart-warning">Could not format the response: ${escapeHtml(getErrorMessage(error))}</p><pre>${escapeHtml(markdownText)}</pre>`;
+                this._view.webview.html = this._getHtmlForWebview(this._view.webview, message, snippetCode);
             }
         }
     }
@@ -324,7 +551,7 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
         const snippetBlock = snippetCode && snippetCode.trim() ? `
             <div class="card snippet-card">
                 <div class="card-label">SELECTED SNIPPET:</div>
-                <pre><code>${snippetCode.trim()}</code></pre>
+                <pre><code>${escapeHtml(snippetCode.trim())}</code></pre>
             </div>
         ` : '';
 
@@ -333,6 +560,7 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
     <style>
         body {
             font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
@@ -449,6 +677,64 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
             align-items: center;
             margin-top: 30px;
             color: var(--vscode-descriptionForeground);
+        }
+
+        .flowchart-card {
+            background: var(--vscode-editor-background);
+            border: 1px solid var(--vscode-widget-border, var(--vscode-activityBar-border, transparent));
+            border-radius: 10px;
+            padding: 14px 8px;
+            margin-bottom: 14px;
+            overflow: hidden;
+        }
+
+        .flowchart-title {
+            color: var(--vscode-textLink-foreground);
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 1px;
+            margin: 0 6px 12px;
+        }
+
+        .flowchart-svg {
+            display: block;
+            height: auto;
+            max-height: 65vh;
+            width: 100%;
+        }
+
+        .flow-node {
+            fill: var(--vscode-button-background, #2563eb);
+            stroke: var(--vscode-focusBorder, #60a5fa);
+            stroke-width: 1.5;
+        }
+
+        .node-label {
+            fill: var(--vscode-button-foreground, #fff);
+            font-size: 13px;
+            font-family: var(--vscode-font-family, sans-serif);
+        }
+
+        .flow-edge {
+            fill: none;
+            stroke: var(--vscode-textLink-foreground, #60a5fa);
+            stroke-width: 2;
+        }
+
+        .arrow-head {
+            fill: var(--vscode-textLink-foreground, #60a5fa);
+        }
+
+        .edge-label {
+            fill: var(--vscode-descriptionForeground);
+            font-size: 11px;
+            font-family: var(--vscode-font-family, sans-serif);
+        }
+
+        .flowchart-warning {
+            border-left: 3px solid var(--vscode-editorWarning-foreground);
+            color: var(--vscode-descriptionForeground);
+            padding: 8px 10px;
         }
 
         .spinner {

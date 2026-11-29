@@ -62,7 +62,7 @@ Explore potential code examples and mini-projects that connect programming conce
 * **Context-Aware Explanations:** Provides the surrounding code to the AI service to help it produce more relevant explanations.
 * **Integrated Sidebar:** Keeps learning tools within the VS Code interface, reducing the need to switch between applications.
 * **Beginner-Friendly Language:** Focuses on clear explanations, intuitive mental models, and practical examples.
-* **Simplified AI Access:** Uses a serverless proxy to connect to an LLM API without requiring beginners to configure their own API keys.
+* **Bring Your Own Key (BYOK):** Optionally connect Groq or Hugging Face with your own API key, stored securely in VS Code Secret Storage.
 
 ## Why Code Learner?
 
@@ -86,6 +86,22 @@ Code Learner is available on both the Visual Studio Code Marketplace and Open VS
 Search for `Code Learner` in your preferred marketplace and install the extension.
 
 ## How to Use
+
+### Configure Your Own API Key (BYOK)
+
+Code Learner uses the built-in serverless proxy by default. To use your own provider credentials:
+
+1. Open the Command Palette and run `Code Learner: Configure BYOK API Key`.
+2. Choose Groq or Hugging Face in the `Code Learner: Provider` setting.
+3. Enter the API key for that provider when prompted.
+4. Optionally set `Code Learner: Model` to a model ID supported by the selected provider.
+
+The key is stored in VS Code Secret Storage and is not written to `settings.json`. To stop using BYOK, run `Code Learner: Remove BYOK API Key`; subsequent requests will use the serverless proxy again.
+
+Default models:
+
+* Groq: `llama-3.3-70b-versatile`
+* Hugging Face: `meta-llama/Llama-3.3-70B-Instruct`
 
 ### Explain Selected Code
 
@@ -137,7 +153,7 @@ You can also access these commands through the Command Palette or the editor's c
 
 Code Learner is built with TypeScript and the Visual Studio Code Extension API.
 
-When you request an explanation or another AI-powered feature, the extension sends the relevant code, language information, and other applicable context to a serverless proxy. The proxy handles the request to the configured LLM service, and the generated response is displayed in the Code Learner sidebar.
+When you request an explanation or another AI-powered feature, the extension sends the relevant code, language information, and other applicable context to the configured inference service. If a BYOK key is configured, Groq or Hugging Face receives the request directly. Otherwise, the request goes through the serverless proxy. The generated response is displayed in the Code Learner sidebar.
 
 This architecture allows beginners to access AI-assisted learning features without managing their own API credentials.
 
