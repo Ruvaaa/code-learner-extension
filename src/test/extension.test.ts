@@ -10,6 +10,7 @@ import {
 	renderMermaidFlowchart
 } from '../flowchart';
 import { escapeHtml } from '../html';
+import { discoverProviderModels, getModelsEndpoint, parseModelIds } from '../modelDiscovery';
 import { renderSafeMarkdown } from '../safeMarkdown';
 import { CodeLearnerViewProvider } from '../extension';
 
@@ -48,6 +49,34 @@ suite('Extension Test Suite', () => {
 	test('Sample test', () => {
 		assert.strictEqual(-1, [1, 2, 3].indexOf(5));
 		assert.strictEqual(-1, [1, 2, 3].indexOf(0));
+	});
+
+	test('discovers accessible models through OpenAI-compatible model endpoints', async () => {
+		assert.strictEqual(
+			getModelsEndpoint('https://api.groq.com/openai/v1/chat/completions'),
+			'https://api.groq.com/openai/v1/models'
+		);
+		assert.deepStrictEqual(parseModelIds({
+			data: [{ id: 'model-a' }, { id: 'model-b' }, { id: 'model-a' }, {}]
+		}), ['model-a', 'model-b']);
+
+		let requestUrl = '';
+		let requestInit: RequestInit | undefined;
+		const models = await discoverProviderModels({
+			endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+			apiKey: 'test-secret',
+			header: 'Authorization',
+			prefix: 'Bearer ',
+			fetcher: async (input, init) => {
+				requestUrl = String(input);
+				requestInit = init;
+				return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-oss-120b' }] }), { status: 200 });
+			}
+		});
+
+		assert.strictEqual(requestUrl, 'https://api.groq.com/openai/v1/models');
+		assert.strictEqual(new Headers(requestInit?.headers).get('Authorization'), 'Bearer test-secret');
+		assert.deepStrictEqual(models, ['openai/gpt-oss-120b']);
 	});
 
 	test('parses a beginner-friendly project flow and branch labels', () => {
@@ -224,6 +253,7 @@ suite('Extension Test Suite', () => {
 		this.timeout(10000);
 		const configuration = vscode.workspace.getConfiguration('codeLearner');
 		const previousProvider = configuration.inspect<string>('provider')?.globalValue;
+		const previousModel = configuration.inspect<string>('model')?.globalValue;
 		const originalFetch = globalThis.fetch;
 		let providerRequest: { url: string; init?: RequestInit } | undefined;
 		const analyticsPayloads: Array<{ events: Array<{ name: string }> }> = [];
@@ -247,7 +277,10 @@ suite('Extension Test Suite', () => {
 		};
 
 		try {
-			await configuration.update('provider', 'groq', vscode.ConfigurationTarget.Global);
+			await Promise.all([
+				configuration.update('provider', 'groq', vscode.ConfigurationTarget.Global),
+				configuration.update('model', 'openai/gpt-oss-120b', vscode.ConfigurationTarget.Global)
+			]);
 			const provider = new CodeLearnerViewProvider(vscode.Uri.file('.'), createTestSecrets('test-api-key'), analytics);
 			await provider.handleExplainCode('print(total)', 'python', 'total = 1\nprint(total)');
 			await new Promise<void>(resolve => setImmediate(resolve));
@@ -257,8 +290,10 @@ suite('Extension Test Suite', () => {
 			assert.match(providerRequest.url, /api\.groq\.com/);
 			assert.strictEqual(new Headers(providerRequest.init?.headers).get('Authorization'), 'Bearer test-api-key');
 			const body = JSON.parse(String(providerRequest.init?.body)) as {
+				model: string;
 				messages: Array<{ content: string }>;
 			};
+			assert.strictEqual(body.model, 'openai/gpt-oss-120b');
 			assert.match(body.messages[1].content, /Full file context:\ntotal = 1\nprint\(total\)/);
 			assert.match(body.messages[1].content, /Code:\nprint\(total\)/);
 			const eventNames = analyticsPayloads.flatMap(payload => payload.events.map(event => event.name));
@@ -269,7 +304,10 @@ suite('Extension Test Suite', () => {
 		} finally {
 			analytics.dispose();
 			globalThis.fetch = originalFetch;
-			await configuration.update('provider', previousProvider, vscode.ConfigurationTarget.Global);
+			await Promise.all([
+				configuration.update('provider', previousProvider, vscode.ConfigurationTarget.Global),
+				configuration.update('model', previousModel, vscode.ConfigurationTarget.Global)
+			]);
 		}
 	});
 

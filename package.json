@@ -4,7 +4,7 @@
   "description": "An absolute beginner's programming assistant that explains highlighted code snippets and errors in plain, jargon-free English directly inside your editor.",
   "publisher": "Ruvaaaaaa",
   "icon": "icon.png",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "repository": {
     "type": "git",
     "url": "https://github.com/Ruvaaa/code-learner-extension.git"
@@ -194,7 +194,7 @@
         "codeLearner.model": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Model ID sent to the API. Optional for Groq and Hugging Face, which have defaults; required for a custom provider."
+          "markdownDescription": "Model ID sent to the API. If empty, Code Learner will try to list available models and ask you to choose one; enter a model ID manually if the provider does not support listing."
         },
         "codeLearner.analytics.enabled": {
           "type": "boolean",

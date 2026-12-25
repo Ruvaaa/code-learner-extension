@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { AnalyticsClient } from './analytics';
 import { combineConceptualModelResponse, renderMermaidFlowchart } from './flowchart';
 import { escapeHtml } from './html';
+import { discoverProviderModels } from './modelDiscovery';
 import { renderSafeMarkdown } from './safeMarkdown';
 
 const BYOK_SECRET_KEY = 'codeLearner.byokApiKey';
@@ -84,6 +85,63 @@ function parseResponseJson<T>(body: string): T | undefined {
     }
 }
 
+async function promptForProviderModel(
+    endpoint: string,
+    apiKey: string,
+    apiKeyHeader: string,
+    apiKeyPrefix: string
+): Promise<string | undefined> {
+    let models: string[] = [];
+    try {
+        models = await discoverProviderModels({
+            endpoint,
+            apiKey,
+            header: apiKeyHeader,
+            prefix: apiKeyPrefix
+        });
+        if (!models.length) {
+            throw new Error('The provider did not return any model IDs.');
+        }
+    } catch (error) {
+        await vscode.window.showWarningMessage(
+            'Could not retrieve this provider’s model list. It may not support model discovery; enter a model ID manually.'
+        );
+        return vscode.window.showInputBox({
+            title: 'Enter Model ID',
+            prompt: 'Enter a model ID enabled for this API key.',
+            placeHolder: 'Model ID from your provider',
+            ignoreFocusOut: true,
+            validateInput: value => value.trim() ? undefined : 'A model ID is required.'
+        });
+    }
+
+    const manualOption = {
+        label: 'Enter model ID manually',
+        description: 'Use a model ID from your provider.',
+        modelId: ''
+    };
+    const selection = await vscode.window.showQuickPick([
+        ...models.map(modelId => ({ label: modelId, description: 'Available to this API key.', modelId })),
+        manualOption
+    ], {
+        title: 'Choose an AI Model',
+        placeHolder: 'Select a model available to your API key'
+    });
+    if (!selection) {
+        return undefined;
+    }
+    if (!selection.modelId) {
+        return vscode.window.showInputBox({
+            title: 'Enter Model ID',
+            prompt: 'Enter a model ID enabled for this API key.',
+            placeHolder: 'Model ID from your provider',
+            ignoreFocusOut: true,
+            validateInput: value => value.trim() ? undefined : 'A model ID is required.'
+        });
+    }
+    return selection.modelId;
+}
+
 async function migrateLegacyApiKey(secrets: vscode.SecretStorage): Promise<void> {
     const configuration = vscode.workspace.getConfiguration('codeLearner');
     const inspection = configuration.inspect<string>(LEGACY_API_KEY_SETTING);
@@ -120,7 +178,6 @@ async function configureApiKey(secrets: vscode.SecretStorage, analytics: Analyti
     }
 
     let endpoint: string | undefined;
-    let model: string | undefined;
     let apiKeyHeader: string | undefined;
     let apiKeyPrefix: string | undefined;
 
@@ -143,18 +200,6 @@ async function configureApiKey(secrets: vscode.SecretStorage, analytics: Analyti
             }
         });
         if (!endpoint) {
-            return;
-        }
-
-        model = await vscode.window.showInputBox({
-            title: 'Custom API Model',
-            prompt: 'Enter a model ID supported by this API.',
-            value: configuration.get<string>('model', ''),
-            placeHolder: 'e.g. model-name',
-            ignoreFocusOut: true,
-            validateInput: value => value.trim() ? undefined : 'A model ID is required.'
-        });
-        if (!model) {
             return;
         }
 
@@ -211,10 +256,29 @@ async function configureApiKey(secrets: vscode.SecretStorage, analytics: Analyti
         return;
     }
 
+    const providerEndpoint = selectedProvider.id === 'custom'
+        ? endpoint
+        : selectedProvider.id === 'groq'
+            ? 'https://api.groq.com/openai/v1/chat/completions'
+            : 'https://router.huggingface.co/v1/chat/completions';
+    if (!providerEndpoint) {
+        await vscode.window.showErrorMessage('Code Learner could not determine the selected provider endpoint.');
+        return;
+    }
+    const model = await promptForProviderModel(
+        providerEndpoint,
+        apiKey.trim(),
+        apiKeyHeader ?? 'Authorization',
+        apiKeyPrefix ?? 'Bearer '
+    );
+    if (!model) {
+        return;
+    }
+
     await configuration.update('provider', selectedProvider.id, vscode.ConfigurationTarget.Global);
+    await configuration.update('model', model, vscode.ConfigurationTarget.Global);
     if (selectedProvider.id === 'custom') {
         await configuration.update('endpoint', endpoint, vscode.ConfigurationTarget.Global);
-        await configuration.update('model', model, vscode.ConfigurationTarget.Global);
         await configuration.update('apiKeyHeader', apiKeyHeader, vscode.ConfigurationTarget.Global);
         await configuration.update('apiKeyPrefix', apiKeyPrefix, vscode.ConfigurationTarget.Global);
     }
@@ -582,13 +646,15 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    private async queryByokProvider(payload: AiRequestPayload, apiKey: string): Promise<string> {
+    private async queryByokProvider(
+        payload: AiRequestPayload,
+        apiKey: string,
+        modelOverride?: string,
+        mayRediscoverModel = true
+    ): Promise<string> {
         const configuration = vscode.workspace.getConfiguration('codeLearner');
         const provider = configuration.get<string>('provider', 'groq');
-        const configuredModel = configuration.get<string>('model', '').trim();
-        const model = configuredModel || (provider === 'huggingface'
-            ? 'meta-llama/Llama-3.3-70B-Instruct'
-            : provider === 'groq' ? 'llama-3.3-70b-versatile' : '');
+        let model = modelOverride ?? configuration.get<string>('model', '').trim();
         const endpoint = provider === 'huggingface'
             ? 'https://router.huggingface.co/v1/chat/completions'
             : provider === 'groq'
@@ -612,6 +678,14 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
         }
         if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(apiKeyHeader)) {
             return '**BYOK Configuration Error:** `Code Learner: API Key Header` must be a valid HTTP header name.';
+        }
+        if (!model) {
+            const selectedModel = await promptForProviderModel(endpoint, apiKey, apiKeyHeader, apiKeyPrefix);
+            if (!selectedModel) {
+                return '**Model selection cancelled.** No AI request was sent. You can try again when you’re ready.';
+            }
+            model = selectedModel;
+            await configuration.update('model', model, vscode.ConfigurationTarget.Global);
         }
 
         const modeInstructions: Record<string, string> = {
@@ -656,6 +730,19 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
             const body = await response.text();
 
             if (!response.ok) {
+                if (response.status === 404) {
+                    if (mayRediscoverModel) {
+                        const selectedModel = await promptForProviderModel(endpoint, apiKey, apiKeyHeader, apiKeyPrefix);
+                        if (!selectedModel) {
+                            return '**Model selection cancelled.** The provider request was not retried.';
+                        }
+                        if (selectedModel !== model) {
+                            await configuration.update('model', selectedModel, vscode.ConfigurationTarget.Global);
+                            return this.queryByokProvider(payload, apiKey, selectedModel, false);
+                        }
+                    }
+                    return `**BYOK Model or Endpoint Not Found:** The provider could not use \`${model}\`. Choose another available model or check the endpoint.`;
+                }
                 return `**BYOK Error ${response.status}:** ${getResponseError(body)}`;
             }
 

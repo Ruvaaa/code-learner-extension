@@ -103,15 +103,10 @@ Code Learner uses the built-in serverless proxy by default. To use your own prov
 
 1. Open the Command Palette and run `Code Learner: Configure BYOK API Key`.
 2. Choose Groq, Hugging Face, or a custom OpenAI-compatible API.
-3. If you choose a custom API, follow the prompts for its endpoint, model, and authentication style. Custom endpoints must use HTTPS; HTTP is allowed only for `localhost` or a loopback address.
+3. If you choose a custom API, follow the prompts for its endpoint and authentication style. Custom endpoints must use HTTPS; HTTP is allowed only for `localhost` or a loopback address.
 4. Enter your API key when prompted.
 
-The key is stored in VS Code Secret Storage and is not written to `settings.json`. Custom providers must accept OpenAI-compatible chat-completions requests and return the standard `choices[0].message.content` response. Arbitrary APIs using a different request/response format are not supported. Advanced users can also edit the provider settings directly. To stop using BYOK, run `Code Learner: Remove BYOK API Key`; subsequent requests will use the serverless proxy again.
-
-Default models:
-
-* Groq: `llama-3.3-70b-versatile`
-* Hugging Face: `meta-llama/Llama-3.3-70B-Instruct`
+The key is stored in VS Code Secret Storage and is not written to `settings.json`. Code Learner tries to retrieve the models available to that key and lets you choose; if the provider doesn’t support model discovery, you can enter its model ID manually. There is no hardcoded default model. Providers must accept OpenAI-compatible chat-completions requests and return the standard `choices[0].message.content` response. Arbitrary APIs using a different request/response format are not supported. To stop using BYOK, run `Code Learner: Remove BYOK API Key`; subsequent requests will use the serverless proxy again.
 
 ### Explain Selected Code
 
