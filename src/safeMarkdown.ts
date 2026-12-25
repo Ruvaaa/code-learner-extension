@@ -13,6 +13,8 @@ export async function renderSafeMarkdown(markdown: string): Promise<string> {
     const renderer = new Renderer();
 
     renderer.html = ({ text }) => escapeHtml(text);
+    const renderTable = renderer.table.bind(renderer);
+    renderer.table = token => `<div class="markdown-table-wrap">${renderTable(token)}</div>`;
     renderer.link = ({ href, title, tokens }) => {
         const label = renderer.parser.parseInline(tokens);
         if (!isAllowedLink(href)) {

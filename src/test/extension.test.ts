@@ -151,6 +151,17 @@ suite('Extension Test Suite', () => {
 		assert.match(html, /tracking image/);
 	});
 
+	test('wraps markdown tables so sidebar styles can contain wide content', async () => {
+		const html = await renderSafeMarkdown([
+			'| Group | Details |',
+			'| --- | --- |',
+			'| Training | A long explanation that should wrap inside the table cell. |'
+		].join('\n'));
+
+		assert.match(html, /<div class="markdown-table-wrap"><table>/);
+		assert.match(html, /<td>A long explanation that should wrap inside the table cell\.<\/td>/);
+	});
+
 	test('sends allowlisted analytics events with a persisted anonymous installation ID', async () => {
 		const storage = createAnalyticsStorage();
 		const payloads: Array<Record<string, unknown>> = [];

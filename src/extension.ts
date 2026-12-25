@@ -817,6 +817,7 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
             background-color: var(--vscode-sideBar-background);
             color: var(--vscode-foreground);
             line-height: 1.6;
+            overflow-wrap: anywhere;
         }
 
         .header {
@@ -860,6 +861,28 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
             border-radius: 10px;
             padding: 14px;
             margin-bottom: 14px;
+            min-width: 0;
+            max-width: 100%;
+        }
+
+        .markdown-table-wrap {
+            max-width: 100%;
+            overflow-x: auto;
+        }
+
+        .markdown-table-wrap table {
+            width: 100%;
+            table-layout: fixed;
+            border-collapse: collapse;
+        }
+
+        .markdown-table-wrap th,
+        .markdown-table-wrap td {
+            border: 1px solid var(--vscode-widget-border, var(--vscode-activityBar-border, transparent));
+            padding: 6px 8px;
+            text-align: left;
+            vertical-align: top;
+            overflow-wrap: anywhere;
         }
 
         .snippet-card {
