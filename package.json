@@ -4,7 +4,7 @@
   "description": "An absolute beginner's programming assistant that explains highlighted code snippets and errors in plain, jargon-free English directly inside your editor.",
   "publisher": "Ruvaaaaaa",
   "icon": "icon.png",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "repository": {
     "type": "git",
     "url": "https://github.com/Ruvaaa/code-learner-extension.git"
@@ -165,19 +165,41 @@
           "type": "string",
           "enum": [
             "groq",
-            "huggingface"
+            "huggingface",
+            "custom"
           ],
           "enumDescriptions": [
             "Use Groq for direct BYOK requests.",
-            "Use the Hugging Face Inference API for direct BYOK requests."
+            "Use the Hugging Face Inference API for direct BYOK requests.",
+            "Use a custom OpenAI-compatible chat completions API."
           ],
           "default": "groq",
           "description": "AI provider used when a BYOK API key is configured."
         },
+        "codeLearner.endpoint": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Full chat-completions URL for the custom provider (for example, `https://api.example.com/v1/chat/completions`). Used only when `Code Learner: Provider` is `custom`."
+        },
+        "codeLearner.apiKeyHeader": {
+          "type": "string",
+          "default": "Authorization",
+          "description": "HTTP header used to send the BYOK key to a custom provider."
+        },
+        "codeLearner.apiKeyPrefix": {
+          "type": "string",
+          "default": "Bearer ",
+          "markdownDescription": "Text prepended to the BYOK key in the custom provider's auth header. Set to empty for providers that expect the raw key (for example, `x-api-key`)."
+        },
         "codeLearner.model": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Optional model ID override. Leave empty to use the provider default (`llama-3.3-70b-versatile` for Groq or `meta-llama/Llama-3.3-70B-Instruct` for Hugging Face)."
+          "markdownDescription": "Model ID sent to the API. Optional for Groq and Hugging Face, which have defaults; required for a custom provider."
+        },
+        "codeLearner.analytics.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Share anonymous usage events to help improve Code Learner. Analytics never includes code, prompts, responses, file or workspace details, API keys, or personal information. Disable to stop sending events."
         }
       }
     }

@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { AnalyticsClient } from './analytics';
 import { combineConceptualModelResponse, renderMermaidFlowchart } from './flowchart';
 import { escapeHtml } from './html';
 import { renderSafeMarkdown } from './safeMarkdown';
@@ -34,6 +35,19 @@ interface ProviderResponse {
 
 async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
     return fetch(url, { ...init, signal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS) });
+}
+
+function isAllowedProviderEndpoint(endpoint: string): boolean {
+    try {
+        const url = new URL(endpoint);
+        if (url.username || url.password) {
+            return false;
+        }
+        return url.protocol === 'https:'
+            || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname));
+    } catch {
+        return false;
+    }
 }
 
 function getErrorMessage(error: unknown): string {
@@ -90,13 +104,104 @@ async function migrateLegacyApiKey(secrets: vscode.SecretStorage): Promise<void>
     }
 }
 
-async function configureApiKey(secrets: vscode.SecretStorage): Promise<void> {
-    const provider = vscode.workspace.getConfiguration('codeLearner').get<string>('provider', 'groq');
-    const providerLabel = provider === 'huggingface' ? 'Hugging Face' : 'Groq';
+async function configureApiKey(secrets: vscode.SecretStorage, analytics: AnalyticsClient): Promise<void> {
+    const configuration = vscode.workspace.getConfiguration('codeLearner');
+    const providers = [
+        { label: 'Groq', description: 'Use Groq’s API', id: 'groq' },
+        { label: 'Hugging Face', description: 'Use Hugging Face Inference', id: 'huggingface' },
+        { label: 'Custom OpenAI-compatible API', description: 'Use another compatible service', id: 'custom' }
+    ] as const;
+    const selectedProvider = await vscode.window.showQuickPick(providers, {
+        title: 'Set Up Bring Your Own Key',
+        placeHolder: 'Choose your AI provider'
+    });
+    if (!selectedProvider) {
+        return;
+    }
+
+    let endpoint: string | undefined;
+    let model: string | undefined;
+    let apiKeyHeader: string | undefined;
+    let apiKeyPrefix: string | undefined;
+
+    if (selectedProvider.id === 'custom') {
+        endpoint = await vscode.window.showInputBox({
+            title: 'Custom API Endpoint',
+            prompt: 'Enter the full OpenAI-compatible chat-completions URL.',
+            value: configuration.get<string>('endpoint', ''),
+            placeHolder: 'https://api.example.com/v1/chat/completions',
+            ignoreFocusOut: true,
+            validateInput: value => {
+                try {
+                    const url = new URL(value.trim());
+                    return isAllowedProviderEndpoint(url.toString())
+                        ? undefined
+                        : 'Use HTTPS, or HTTP only for a local endpoint (localhost or loopback).';
+                } catch {
+                    return 'Enter a valid HTTPS URL or a local HTTP endpoint.';
+                }
+            }
+        });
+        if (!endpoint) {
+            return;
+        }
+
+        model = await vscode.window.showInputBox({
+            title: 'Custom API Model',
+            prompt: 'Enter a model ID supported by this API.',
+            value: configuration.get<string>('model', ''),
+            placeHolder: 'e.g. model-name',
+            ignoreFocusOut: true,
+            validateInput: value => value.trim() ? undefined : 'A model ID is required.'
+        });
+        if (!model) {
+            return;
+        }
+
+        const authOptions = [
+            { label: 'Bearer token', description: 'Authorization: Bearer <key>', header: 'Authorization', prefix: 'Bearer ' },
+            { label: 'API key header', description: 'x-api-key: <key>', header: 'x-api-key', prefix: '' },
+            { label: 'Custom header', description: 'Choose a header name and optional prefix', custom: true }
+        ];
+        const auth = await vscode.window.showQuickPick(authOptions, {
+            title: 'Custom API Authentication',
+            placeHolder: 'Choose how the API expects its key'
+        });
+        if (!auth) {
+            return;
+        }
+        if ('custom' in auth && auth.custom) {
+            apiKeyHeader = await vscode.window.showInputBox({
+                title: 'API Key Header',
+                prompt: 'Enter the HTTP header name used for the API key.',
+                value: configuration.get<string>('apiKeyHeader', 'Authorization'),
+                placeHolder: 'Authorization',
+                ignoreFocusOut: true,
+                validateInput: value => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value.trim())
+                    ? undefined
+                    : 'Enter a valid HTTP header name.'
+            });
+            if (!apiKeyHeader) {
+                return;
+            }
+            apiKeyPrefix = await vscode.window.showInputBox({
+                title: 'API Key Prefix',
+                prompt: 'Optional text to put before the key (for example, "Bearer ").',
+                value: configuration.get<string>('apiKeyPrefix', 'Bearer '),
+                ignoreFocusOut: true
+            });
+            if (apiKeyPrefix === undefined) {
+                return;
+            }
+        } else {
+            apiKeyHeader = auth.header;
+            apiKeyPrefix = auth.prefix;
+        }
+    }
 
     const apiKey = await vscode.window.showInputBox({
-        title: `Configure ${providerLabel} API Key`,
-        prompt: `Enter your ${providerLabel} API key. It is stored securely in VS Code Secret Storage.`,
+        title: `Configure ${selectedProvider.label} API Key`,
+        prompt: 'Enter your API key. It is stored securely in VS Code Secret Storage.',
         password: true,
         ignoreFocusOut: true,
         validateInput: value => value.trim() ? undefined : 'An API key is required.'
@@ -106,19 +211,38 @@ async function configureApiKey(secrets: vscode.SecretStorage): Promise<void> {
         return;
     }
 
+    await configuration.update('provider', selectedProvider.id, vscode.ConfigurationTarget.Global);
+    if (selectedProvider.id === 'custom') {
+        await configuration.update('endpoint', endpoint, vscode.ConfigurationTarget.Global);
+        await configuration.update('model', model, vscode.ConfigurationTarget.Global);
+        await configuration.update('apiKeyHeader', apiKeyHeader, vscode.ConfigurationTarget.Global);
+        await configuration.update('apiKeyPrefix', apiKeyPrefix, vscode.ConfigurationTarget.Global);
+    }
     await secrets.store(BYOK_SECRET_KEY, apiKey.trim());
-    await vscode.window.showInformationMessage(`${providerLabel} API key saved securely.`);
+    void analytics.record('byok_configured');
+    await vscode.window.showInformationMessage(`${selectedProvider.label} is ready to use.`);
 }
 
 export function activate(context: vscode.ExtensionContext) {
-    const provider = new CodeLearnerViewProvider(context.extensionUri, context.secrets);
+    const analytics = new AnalyticsClient(context.globalState, {
+        version: String(context.extension.packageJSON.version),
+        isEnabled: () => vscode.workspace.getConfiguration('codeLearner').get<boolean>('analytics.enabled', true)
+    });
+    const analyticsConfigListener = vscode.workspace.onDidChangeConfiguration(event => {
+        if (event.affectsConfiguration('codeLearner.analytics.enabled')) {
+            analytics.onConfigurationChanged();
+        }
+    });
+    context.subscriptions.push(analytics, analyticsConfigListener);
+
+    const provider = new CodeLearnerViewProvider(context.extensionUri, context.secrets, analytics);
     void migrateLegacyApiKey(context.secrets).catch(error => {
         void vscode.window.showErrorMessage(`Code Learner could not migrate the saved API key: ${getErrorMessage(error)}`);
     });
 
     const configureApiKeyCommand = vscode.commands.registerCommand(
         'code-learner.configureApiKey',
-        () => configureApiKey(context.secrets)
+        () => configureApiKey(context.secrets, analytics)
     );
 
     const clearApiKeyCommand = vscode.commands.registerCommand(
@@ -307,6 +431,8 @@ export function activate(context: vscode.ExtensionContext) {
         getExamplesCommand,
         explainErrorCommand
     );
+
+    void analytics.record('extension_activated');
 }
 
 export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
@@ -316,7 +442,8 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
 
     constructor(
         private readonly _extensionUri: vscode.Uri,
-        private readonly _secrets: vscode.SecretStorage
+        private readonly _secrets: vscode.SecretStorage,
+        private readonly _analytics?: AnalyticsClient
     ) {}
 
     public resolveWebviewView(
@@ -335,6 +462,8 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
     }
 
     public async handleExplainCode(code: string, languageId: string, fullContext: string) {
+        void this._analytics?.record('explanation_requested');
+        void this._analytics?.record('code_explanation_requested');
         this.showLoading('Explaining code in plain English...', code);
         const response = await this.queryAiProxy({
             mode: 'explain',
@@ -388,6 +517,7 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
     }
 
     public async handleExplainError(errorMessage: string, codeContext: string, languageId: string) {
+        void this._analytics?.record('explanation_requested');
         this.showLoading('Analyzing error diagnostics...', codeContext);
         const response = await this.queryAiProxy({
             mode: 'explain_error',
@@ -400,6 +530,7 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
     }
 
     public async handleNotebookError(code: string, errorText: string) {
+        void this._analytics?.record('explanation_requested');
         this.showLoading('Analyzing notebook execution error...', code);
         const response = await this.queryAiProxy({
             mode: 'notebook_error',
@@ -439,11 +570,13 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
             }
 
             const result = [data.result, data.explanation, data.message, data.text]
-                .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
-                || 'No response generated.';
+                .find((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+            if (result) {
+                void this._analytics?.record('managed_api_used');
+            }
             return payload.mode === 'conceptual_model'
-                ? combineConceptualModelResponse(result, typeof data.mermaid === 'string' ? data.mermaid : undefined)
-                : result;
+                ? combineConceptualModelResponse(result || 'No response generated.', typeof data.mermaid === 'string' ? data.mermaid : undefined)
+                : result || 'No response generated.';
         } catch (error) {
             return `**Request Error:** ${getErrorMessage(error)}`;
         }
@@ -455,10 +588,31 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
         const configuredModel = configuration.get<string>('model', '').trim();
         const model = configuredModel || (provider === 'huggingface'
             ? 'meta-llama/Llama-3.3-70B-Instruct'
-            : 'llama-3.3-70b-versatile');
+            : provider === 'groq' ? 'llama-3.3-70b-versatile' : '');
         const endpoint = provider === 'huggingface'
             ? 'https://router.huggingface.co/v1/chat/completions'
-            : 'https://api.groq.com/openai/v1/chat/completions';
+            : provider === 'groq'
+                ? 'https://api.groq.com/openai/v1/chat/completions'
+                : configuration.get<string>('endpoint', '').trim();
+        const apiKeyHeader = provider === 'custom'
+            ? configuration.get<string>('apiKeyHeader', 'Authorization').trim()
+            : 'Authorization';
+        const apiKeyPrefix = provider === 'custom'
+            ? configuration.get<string>('apiKeyPrefix', 'Bearer ')
+            : 'Bearer ';
+
+        if (!endpoint) {
+            return '**BYOK Configuration Error:** Set `Code Learner: Endpoint` to the custom provider’s chat-completions URL.';
+        }
+        if (!model) {
+            return '**BYOK Configuration Error:** Set `Code Learner: Model` to a model ID supported by the custom provider.';
+        }
+        if (!isAllowedProviderEndpoint(endpoint)) {
+            return '**BYOK Configuration Error:** `Code Learner: Endpoint` must use HTTPS, or HTTP only for a local endpoint (localhost or loopback).';
+        }
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(apiKeyHeader)) {
+            return '**BYOK Configuration Error:** `Code Learner: API Key Header` must be a valid HTTP header name.';
+        }
 
         const modeInstructions: Record<string, string> = {
             explain: 'Explain the selected code clearly for an absolute beginner. Define unfamiliar terms.',
@@ -481,7 +635,7 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
             const response = await fetchWithTimeout(endpoint, {
                 method: 'POST',
                 headers: {
-                    'Authorization': `Bearer ${apiKey}`,
+                    [apiKeyHeader]: `${apiKeyPrefix}${apiKey}`,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify({
@@ -510,7 +664,11 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
                 return '**BYOK Response Error:** The provider returned invalid JSON.';
             }
             const content = data.choices?.[0]?.message?.content;
-            return content?.trim() || 'No response generated.';
+            const result = content?.trim();
+            if (result) {
+                void this._analytics?.record('byok_api_used');
+            }
+            return result || 'No response generated.';
         } catch (error) {
             return `**BYOK Request Error:** ${getErrorMessage(error)}`;
         }
@@ -525,9 +683,12 @@ export class CodeLearnerViewProvider implements vscode.WebviewViewProvider {
     }
 
     private async renderMarkdownResponse(markdownText: string, snippetCode?: string, isConceptualModel = false) {
+        const flowchartHtml = isConceptualModel ? renderMermaidFlowchart(markdownText) : undefined;
+        if (flowchartHtml) {
+            void this._analytics?.record('flowchart_generated');
+        }
         if (this._view) {
             try {
-                const flowchartHtml = isConceptualModel ? renderMermaidFlowchart(markdownText) : undefined;
                 const narrative = isConceptualModel
                     ? markdownText.replace(/```mermaid\s*[\s\S]*?```/i, '').trim()
                     : markdownText;

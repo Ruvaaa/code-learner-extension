@@ -62,7 +62,17 @@ Explore potential code examples and mini-projects that connect programming conce
 * **Context-Aware Explanations:** Provides the surrounding code to the AI service to help it produce more relevant explanations.
 * **Integrated Sidebar:** Keeps learning tools within the VS Code interface, reducing the need to switch between applications.
 * **Beginner-Friendly Language:** Focuses on clear explanations, intuitive mental models, and practical examples.
-* **Bring Your Own Key (BYOK):** Optionally connect Groq or Hugging Face with your own API key, stored securely in VS Code Secret Storage.
+* **Bring Your Own Key (BYOK):** Connect Groq, Hugging Face, or a custom OpenAI-compatible API using your own key, stored securely in VS Code Secret Storage.
+
+## Privacy-Conscious Analytics
+
+Anonymous product analytics are enabled by default to understand feature usage and improve Code Learner. The extension sends only an installation-scoped random identifier, event name, UTC timestamp, and extension version to the Code Learner proxy. Events distinguish extension activations from feature use, count explanation actions (including selected-code explanations separately), successfully rendered flowcharts, BYOK setup, and successful managed/BYOK API responses. Explanation events count user actions and do not claim that an AI response succeeded.
+
+Analytics never includes source code, prompts, AI responses, filenames, workspace/project details, API keys, personal information, or platform data. The random identifier is kept in VS Code extension storage. The server stores keyed hashes in daily activity/cohort sets for up to 90 days and retains one keyed first-feature marker per installation without expiry so returning installations are not mislabeled as new; it also keeps an approximate all-time count of feature-active installations. The analytics endpoint does not read or store IP addresses. Vercel may process standard connection metadata under its own policies. AI requests are separate: code/context is sent to the configured AI provider as described in [How It Works](#how-it-works).
+
+Disable analytics at any time using **Code Learner: Analytics: Enabled** in Settings. Opting out clears unsent events and the local analytics identifier; analytics already received by the server cannot be recalled.
+
+Analytics transmission requires the proxy's `/api/analytics` function to be deployed with `ANALYTICS_ID_HASH_SECRET` (a separate random secret of at least 32 characters) and the existing Upstash Redis environment variables configured in Vercel. Until the proxy deployment is updated and the endpoint/Redis writes are verified, analytics are not operational; the extension fails closed and continues working normally.
 
 ## Why Code Learner?
 
@@ -92,11 +102,11 @@ Search for `Code Learner` in your preferred marketplace and install the extensio
 Code Learner uses the built-in serverless proxy by default. To use your own provider credentials:
 
 1. Open the Command Palette and run `Code Learner: Configure BYOK API Key`.
-2. Choose Groq or Hugging Face in the `Code Learner: Provider` setting.
-3. Enter the API key for that provider when prompted.
-4. Optionally set `Code Learner: Model` to a model ID supported by the selected provider.
+2. Choose Groq, Hugging Face, or a custom OpenAI-compatible API.
+3. If you choose a custom API, follow the prompts for its endpoint, model, and authentication style. Custom endpoints must use HTTPS; HTTP is allowed only for `localhost` or a loopback address.
+4. Enter your API key when prompted.
 
-The key is stored in VS Code Secret Storage and is not written to `settings.json`. To stop using BYOK, run `Code Learner: Remove BYOK API Key`; subsequent requests will use the serverless proxy again.
+The key is stored in VS Code Secret Storage and is not written to `settings.json`. Custom providers must accept OpenAI-compatible chat-completions requests and return the standard `choices[0].message.content` response. Arbitrary APIs using a different request/response format are not supported. Advanced users can also edit the provider settings directly. To stop using BYOK, run `Code Learner: Remove BYOK API Key`; subsequent requests will use the serverless proxy again.
 
 Default models:
 
@@ -153,7 +163,7 @@ You can also access these commands through the Command Palette or the editor's c
 
 Code Learner is built with TypeScript and the Visual Studio Code Extension API.
 
-When you request an explanation or another AI-powered feature, the extension sends the relevant code, language information, and other applicable context to the configured inference service. If a BYOK key is configured, Groq or Hugging Face receives the request directly. Otherwise, the request goes through the serverless proxy. The generated response is displayed in the Code Learner sidebar.
+When you request an explanation or another AI-powered feature, the extension sends the relevant code, language information, and other applicable context to the configured inference service. If a BYOK key is configured, the selected Groq, Hugging Face, or custom OpenAI-compatible endpoint receives the request directly. Otherwise, the request goes through the serverless proxy. The generated response is displayed in the Code Learner sidebar.
 
 This architecture allows beginners to access AI-assisted learning features without managing their own API credentials.
 
